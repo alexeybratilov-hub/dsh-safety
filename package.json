@@ -1,0 +1,53 @@
+{
+  "name": "dsh-safety",
+  "version": "3.3.0",
+  "private": true,
+  "description": "DSH-Safety 3.3: merged session improvement, session-scoped backup, full private backup (RezervDSH) and a separate encrypted memory+secrets vault (RezervDSH-Memory). Full restore is two-stage with a detached helper.",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "lib",
+    "bin",
+    "bootstrap",
+    "scripts",
+    "locale/en.json",
+    "locale/ru.json",
+    "icon.svg",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    ".gitignore",
+    "scripts/memory-vault.mjs",
+    "scripts/protect-memory-key.ps1",
+    "scripts/unprotect-memory-key.ps1",
+    "INSTALL.md"
+  ],
+  "scripts": {
+    "test": "node --test --test-isolation=none tests/*.test.mjs",
+    "check": "node --check index.js && node --check lib/memory-vault.mjs && node --check lib/stage2.mjs && node --check scripts/memory-vault.mjs && node --check lib/util.mjs && node --check lib/config.mjs && node --check lib/github.mjs && node --check lib/git.mjs && node --check lib/settings.mjs && node --check lib/sync.mjs && node --check lib/fingerprint.mjs && node --check lib/engine.mjs && node --check lib/scope.mjs && node --check lib/zip.mjs && node --check lib/scoped-backup.mjs && node --test --test-isolation=none tests/*.test.mjs"
+  },
+  "license": "MIT",
+  "engines": {
+    "dsh": "^0.4.0-rc.1"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alexeybratilov-hub/dsh-safety.git"
+  },
+  "homepage": "https://github.com/alexeybratilov-hub/dsh-safety#readme",
+  "bugs": {
+    "url": "https://github.com/alexeybratilov-hub/dsh-safety/issues"
+  }
+}

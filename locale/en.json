@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH-Safety",
+    "description": "Combines session improvement and backup: during the retrospective offers a scoped backup of only this session's backup-worthy changes; full backup stays manual via dsh_safety."
+  }
+}
