@@ -44,10 +44,19 @@ import {
   memoryVaultStatusReport,
 } from './lib/memory-vault.mjs'
 import { prepareStage2Restore } from './lib/stage2.mjs'
+import {
+  capturePrechangeFiles,
+  classifyImprovementCandidates,
+  markPrechangeStatus,
+  openPrechangeSnapshot,
+  rollbackPrechangeSnapshot,
+  testPlanForTarget,
+  verifyImprovementSnapshot,
+} from './lib/improvement.mjs'
 
 export const name = 'safety'
 export const inject = ['tools', 'userQuestions', 'systemPrompt', 'agents']
-export const VERSION = '3.3.0'
+export const VERSION = '3.4.0'
 export const PLUGIN_ID = 'dsh-safety'
 export const TOOL_NAME = 'dsh_safety'
 export const IMPROVEMENT_TOOL_NAME = 'offer_session_improvement'
@@ -88,6 +97,7 @@ export const SYSTEM_SECTION =
   'Do not call offer_session_improvement manually while automatic offers are enabled; the tool remains as a non-blocking fallback (it returns "pending" immediately after showing the card — never wait for the answer inside a tool call). ' +
   'After the user answers «Да, улучшить», the plugin queues a follow-up retrospective turn in this same session; if the user declines or starts a new task before answering, nothing is queued. Never call it mid-task, during clarification, after a failure, or during the retrospective itself.\n' +
   'During the retrospective the plugin deterministically evaluates only changes touched by this session that satisfy the backup rules (custom DSH plugin files and watched DSH settings). ' +
+  'During the retrospective DSH-Safety also permits targeted fixes to custom DSH plugins from its config and to agent-preset bundles ("modes") in the workspace. On the first mutating tool call to such a target the plugin automatically takes a local scoped pre-change snapshot of the affected files (SHA-256, no GitHub, no full profile backup). After the retrospective turn it runs the mandatory test gate: syntax checks of changed files, then the full npm run check / npm test of the affected plugin, or the DSH preset validator for a mode. On failure it automatically restores the files from the snapshot and reports; on success the changes remain. A target without tests is refused — never bypass it: record the finding in memory/skill/report and suggest adding tests. After a rollback do not retry; report and record the lesson. ' +
   'If needed it shows ONE scoped backup card automatically in the background — never block a turn waiting for that answer: do not duplicate the card, do not run manual backup checks, and do not check or back up unrelated changes. ' +
   'After «Да, локально + GitHub» or «Только локально» the scoped backup runs in the background and reports back with a follow-up. ' +
   'Only an explicit user request for a full backup, GitHub status, or plugins/settings sync is a reason to call the tool dsh_safety (action "status" or action "backup" with mode "full", "local" or "github"). ' +
@@ -101,9 +111,12 @@ export const FOLLOWUP_PROMPT = [
   'Сделай по правилам навыка session-improvement (загрузи его):',
   '1. Разбери по журналу сессии, git и артефактам, что заняло больше всего шагов и времени, где были ошибки, переделки и лишние ожидания. Опирайся на факты и числа, а не на догадки.',
   '2. Запиши выводы в процесс улучшения сессий: новый раздел в ретро-документе Mnemon, 2–4 сжатых правила в долговременную память (mnemon_remember и MEMORY.md) и навык — сначала обнови подходящий существующий, а новый создавай только если подходящего нет.',
-  '3. Сформулируй конкретные контрмеры: что в следующий раз сделать иначе, чтобы похожая задача заняла меньше шагов и времени.',
-  '4. После ретроспективы объединённый плагин сам проверит только изменения этой сессии, относящиеся к плагинам и важным настройкам DSH, и при необходимости покажет одну карточку scoped-бэкапа. Не запускай полный бэкап и не проверяй посторонние изменения сам.',
-  '5. Коротко отчитайся пользователю: что замедлило работу, что записано и какой навык обновлён или создан.',
+  '3. Если сессия выявила конкретный устранимый дефект, можешь внести точечное исправление в код собственного DSH-плагина из рабочей области (cfg.plugins) или в бандл агент-пресета-режима (cordis.patch.yml, package.json, skills/ и т.п.). Это разрешено только в ходе улучшения и только по правилам ниже.',
+  '4. Плагин DSH-Safety автоматически при первой изменяющей правке целевого файла создаёт локальный pre-change снимок только затронутых файлов (SHA-256, без GitHub и без полного бэкапа). После завершения хода он сам запускает обязательные тесты затронутой цели: сначала синтаксис изменённых файлов (node --check/JSON), затем полный npm run check / npm test плагина либо валидатор пресета DSH. Все проверки должны пройти.',
+  '5. Если у цели нет тестов (нет npm test / npm run check и тестовых файлов, а для режима недоступен валидатор), автоматическая правка запрещена: не обходи запрет, зафиксируй находку в памяти/навыке и предложи пользователю добавить тест.',
+  '6. Если тесты после правки упали, плагин сам откатит файлы из снимка. Не повторяй попытку: коротко сообщи пользователю, что пробовали, какие тесты упали и что файлы восстановлены; запиши урок в память/навык.',
+  '7. После успешной проверки объединённый плагин сам покажет одну карточку scoped-бэкапа изменений этой сессии. Не запускай полный бэкап и не проверяй посторонние изменения сам.',
+  '8. Коротко отчитайся пользователю: что замедлило работу, что записано, какой навык обновлён или создан и какие плагины/режимы исправлены (или почему не менялись).',
   '',
   'Важно: это и есть улучшение сессии — не повторяй основную задачу и не вызывай инструмент offer_session_improvement в этом ходе.',
 ].join('\n')
@@ -115,7 +128,7 @@ export const QUESTION = Object.freeze({
   options: Object.freeze([
     Object.freeze({
       label: ANSWER_YES,
-      description: 'Разобрать сессию: что замедлило работу, сохранить выводы в ретро-документ, память и навык; затем при необходимости предложить бэкап только изменений этой сессии.',
+      description: 'Разобрать сессию: что замедлило работу, сохранить выводы в ретро-документ, память и навык; при конкретном дефекте — точечно исправить плагин или режим после автоматического pre-change снимка и только с прохождением тестов (иначе авто-откат); затем при необходимости предложить бэкап только изменений этой сессии.',
     }),
     Object.freeze({
       label: ANSWER_NO,
@@ -214,6 +227,39 @@ export function decideAnswer(item) {
   return { kind: 'none' }
 }
 
+function buildRollbackReport(snapshot, result, rollback) {
+  const lines = []
+  lines.push('DSH-Safety: правка плагина/режима не прошла обязательные тесты и автоматически откатана.')
+  lines.push('Цели: ' + ((snapshot.targets || []).map(item => item.title).join(', ') || '—'))
+  for (const file of result.changedFiles || []) lines.push('- изменён файл: ' + file.targetTitle + ': ' + file.rel)
+  lines.push('Проверки:')
+  for (const step of result.steps || []) {
+    lines.push('- ' + (step.ok ? 'OK' : 'FAIL') + ': ' + step.step + (step.error ? ' — ' + step.error : ''))
+    if (step.output) lines.push('  ' + String(step.output).split(/\r?\n/).slice(-12).join('\n  '))
+  }
+  if (result.error) lines.push('- ошибка проверки: ' + result.error)
+  if (rollback.ok) {
+    lines.push('Откат: файлы восстановлены из pre-change снимка (восстановлено: ' + rollback.restored + ', удалено созданных: ' + rollback.removed + ').')
+  } else {
+    lines.push('Откат: ОШИБКА — ' + (rollback.errors || []).join('; '))
+  }
+  lines.push('Снимок сохранён: ' + snapshot.zipPath)
+  lines.push('Повторные попытки правок плагинов/режимов в этой сессии плагин блокирует.')
+  lines.push('')
+  lines.push('Что сделать теперь: коротко сообщи пользователю, что именно не прошло и что файлы восстановлены; зафиксируй урок в ретро-документе/памяти/навыке без повторных правок кода. Не запускай полный бэкап.')
+  return lines.join('\n')
+}
+
+function buildBlockedReport(blocked) {
+  const lines = ['DSH-Safety: автоматические изменения плагина/режима без тестов запрещены — код не изменён.']
+  for (const [key, item] of blocked.entries()) {
+    lines.push('- ' + item.title + ' (' + key + '): ' + (item.reason || 'нет обязательных тестов'))
+  }
+  lines.push('')
+  lines.push('Что сделать теперь: зафиксируй находку в ретро-документе/памяти/навыке и предложи пользователю добавить тест для этой цели; не пытайся обходить запрет.')
+  return lines.join('\n')
+}
+
 class SafetyRuntime {
   constructor(ctx, cfg) {
     this.ctx = ctx
@@ -246,6 +292,11 @@ class SafetyRuntime {
         improvementAbort: null,
         retroTurnPending: false,
         scopedOfferInFlight: false,
+        improvementSnapshot: null,
+        improvementSealed: false,
+        improvementBlocked: new Map(),
+        improvementBlockedReported: false,
+        improvementFinalizing: false,
       }
       this.sessions.set(sessionId, state)
     }
@@ -294,9 +345,9 @@ class SafetyRuntime {
     const s = this.sessions.get(sessionId)
     if (!s) return
     try {
-      if (s.phase === 'improving' && s.improvementSeen && s.retroTurnPending && !s.scopedOfferInFlight) {
+      if (s.phase === 'improving' && s.improvementSeen && s.retroTurnPending && !s.scopedOfferInFlight && !s.improvementFinalizing) {
         s.retroTurnPending = false
-        this.startScopedBackupOffer(agent, s)
+        this.beginImprovementFinalization(agent, s)
         return
       }
       if (this.cfg.autoOffer && s.phase === 'active' && s.changedThisTask && !s.improvementSeen) {
@@ -379,6 +430,10 @@ class SafetyRuntime {
       s.phase = 'improving'
       s.improvementSeen = false
       s.retroTurnPending = false
+      s.improvementSnapshot = null
+      s.improvementSealed = false
+      s.improvementBlocked.clear()
+      s.improvementBlockedReported = false
       this.log('session improvement accepted; retrospective follow-up queued in ' + agent.id)
     } catch (error) {
       if (s.improvementAbort !== abort) return
@@ -649,6 +704,117 @@ class SafetyRuntime {
     }
   }
 
+  /**
+   * Waterfall listener for tools/pre-execute. Runs BEFORE the mutating tool
+   * body: during an improvement turn it creates the pre-change snapshot and
+   * refuses targets without mandatory tests. Any failure returns a deny
+   * decision so the edit never happens without a snapshot.
+   */
+  async onToolPreExecute(exec, next) {
+    let decision = null
+    try {
+      decision = await this.beforeImprovementMutation(exec)
+    } catch (error) {
+      this.log('pre-execute improvement guard failed: ' + errorText(error))
+      decision = {
+        kind: 'deny',
+        reason: 'DSH-Safety: не удалось создать/проверить pre-change снимок улучшения (' + errorText(error) + '); изменение не выполнено.',
+      }
+    }
+    if (decision) return decision
+    return next()
+  }
+
+  async beforeImprovementMutation(exec) {
+    if (this.disposed || !exec || !exec.name || !exec.agent) return null
+    const agent = exec.agent
+    if (!isOfferAllowed(agent)) return null
+    const sessionId = (agent.session && agent.session.id) || agent.id
+    if (!sessionId) return null
+    const s = this.sessions.get(sessionId)
+    if (!s || s.phase !== 'improving' || !s.improvementSeen) return null
+    const cwd = (agent.session && agent.session.cwd) || this.cfg.workspaceRoot
+    const candidates = classifyImprovementCandidates(this.cfg, exec.name, exec.arguments, cwd)
+    if (candidates.length === 0) return null
+    if (s.improvementSealed) {
+      return {
+        kind: 'deny',
+        reason: 'DSH-Safety: улучшение в этой сессии уже откатано после падения тестов; повторные правки плагинов и режимов запрещены. Зафиксируй урок в памяти/навыке и кратко отчитайся пользователю.',
+      }
+    }
+    const targets = []
+    for (const candidate of candidates) {
+      if (!targets.some(item => item.key === candidate.target.key)) targets.push(candidate.target)
+    }
+    for (const target of targets) {
+      const plan = await testPlanForTarget(target, this.cfg)
+      if (plan.available) continue
+      if (!s.improvementBlocked.has(target.key)) {
+        s.improvementBlocked.set(target.key, { title: target.title, kind: target.kind, reason: plan.reason, at: nowIso() })
+        this.log('improvement target blocked (no tests): ' + target.key + ' — ' + plan.reason)
+      }
+      return {
+        kind: 'deny',
+        reason: 'DSH-Safety: автоматические изменения «' + target.title + '» запрещены — у цели нет обязательных тестов (' + (plan.reason || 'npm test / npm run check не найдены') + '). Код не изменён. Зафиксируй находку в памяти/навыке и предложи пользователю добавить тест; обходные пути запрещены.',
+      }
+    }
+    let snapshot = s.improvementSnapshot
+    if (!snapshot) {
+      snapshot = openPrechangeSnapshot(this.cfg, sessionId, targets[0])
+      s.improvementSnapshot = snapshot
+      this.log('pre-change snapshot opened before ' + exec.name + ': ' + snapshot.zipPath)
+    }
+    capturePrechangeFiles(this.cfg, snapshot, candidates)
+    this.log('pre-change guard allowed ' + exec.name + ' (' + candidates.length + ' file(s), snapshot ' + snapshot.id + ')')
+    return null
+  }
+
+  beginImprovementFinalization(agent, s) {
+    if (s.improvementFinalizing) return
+    s.improvementFinalizing = true
+    this.runImprovementFinalization(agent, s)
+      .catch(error => this.log('improvement finalization failed: ' + errorText(error)))
+      .finally(() => { s.improvementFinalizing = false })
+  }
+
+  /**
+   * After the retrospective turn: run the mandatory test gate, keep changes
+   * on success, or restore the pre-change snapshot on failure. Runs in the
+   * background so the turn itself is never blocked by long plugin tests.
+   */
+  async runImprovementFinalization(agent, s) {
+    if (s.improvementSnapshot) {
+      const snapshot = s.improvementSnapshot
+      let result
+      try {
+        result = await verifyImprovementSnapshot(this.cfg, snapshot, { signal: this.abort.signal })
+      } catch (error) {
+        result = { ok: false, changedFiles: [], steps: [{ step: 'проверка тестов', ok: false, error: errorText(error) }] }
+      }
+      if (this.disposed) return
+      if (!result.ok) {
+        const rollback = rollbackPrechangeSnapshot(this.cfg, snapshot)
+        markPrechangeStatus(this.cfg, snapshot, rollback.ok ? 'rolledBack' : 'rollbackFailed', {
+          verification: { ok: result.ok, steps: result.steps, changedFiles: result.changedFiles },
+          rollback: { ok: rollback.ok, restored: rollback.restored, removed: rollback.removed, errors: rollback.errors },
+        })
+        s.improvementSealed = true
+        this.log('improvement rolled back (' + (rollback.ok ? 'ok' : 'failed') + '): ' + snapshot.id)
+        this.notify(agent, buildRollbackReport(snapshot, result, rollback))
+        return
+      }
+      markPrechangeStatus(this.cfg, snapshot, result.noChanges ? 'nochange' : 'verified', {
+        verification: { ok: true, steps: result.steps, changedFiles: result.changedFiles },
+      })
+      this.log('improvement verification passed: ' + snapshot.id + ' files=' + result.changedFiles.length + ' steps=' + result.steps.length)
+    }
+    if (s.improvementBlocked.size > 0 && !s.improvementBlockedReported) {
+      s.improvementBlockedReported = true
+      this.notify(agent, buildBlockedReport(s.improvementBlocked))
+    }
+    this.startScopedBackupOffer(agent, s)
+  }
+
   makeSafetyTool() {
     const runtime = this
     return {
@@ -855,6 +1021,10 @@ export function apply(ctx, config = {}) {
         s.changedThisTask = false
         s.improvementSeen = false
         s.retroTurnPending = false
+        s.improvementSnapshot = null
+        s.improvementSealed = false
+        s.improvementBlocked.clear()
+        s.improvementBlockedReported = false
         runtime.noteActivity(session.id)
       } else if (kind === FOLLOWUP_SOURCE) {
         s.phase = 'improving'
@@ -887,6 +1057,8 @@ export function apply(ctx, config = {}) {
       }
     }
   }, { global: true })
+
+  register('tools/pre-execute', (exec, next) => runtime.onToolPreExecute(exec, next))
 
   register('session/disposed', session => {
     if (!session || !session.id) return

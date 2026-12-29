@@ -185,6 +185,19 @@ test('secret scan catches tokens and private keys but accepts the encrypted blob
   }
 })
 
+test('secret scan ignores env-based assignments but still flags literal secret values', () => {
+  const root = tempDir()
+  try {
+    write(path.join(root, 'env-example.js'), "const cfg = {\n  secret: process.env.MAX_WEBHOOK_SECRET,\n  password: import.meta.env.SECRET,\n}\n")
+    write(path.join(root, 'literal.js'), "const cfg = {\n  password: 'abcdefghijklmnopqrstuvwxyz',\n}\n")
+    const files = scanForSecrets(root).map(item => item.file)
+    assert.ok(!files.includes('env-example.js'), 'environment references are not literal secrets')
+    assert.ok(files.includes('literal.js'))
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('Valera mirror filter excludes models, engine binaries, venv and caches but keeps code/assets', () => {
   const filter = makeMirrorFilter({ id: 'dsh-plugin-valera' })
   assert.equal(filter('index.js'), true)
